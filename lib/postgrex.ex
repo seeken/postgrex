@@ -552,6 +552,45 @@ defmodule Postgrex do
   end
 
   @doc """
+  Executes a pipeline of prepared queries and parameterless SQL statements in a
+  single network round trip.
+
+  Each entry in `operations` must be one of:
+
+    * `{%Postgrex.Query{}, params}` - a query previously prepared with
+      `prepare/4` or `prepare!/4`, preserving all binary `Postgrex.Types`
+      encoders and decoders;
+    * `{:simple, sql}` - a parameterless SQL statement (such as `"BEGIN READ ONLY"`,
+      `"SET LOCAL ..."`, or `"ROLLBACK"`);
+    * `:sync` - an explicit extended-protocol `Sync` error-recovery boundary so
+      subsequent operations still execute if an earlier query fails.
+
+  Returns `{:ok, results}` with one `{:ok, %Postgrex.Result{}}` or
+  `{:error, %Postgrex.Error{} | :skipped}` entry per non-`:sync` operation.
+  """
+  @spec pipeline(conn, [Postgrex.Batch.operation()], [execute_option]) ::
+          {:ok, [{:ok, Postgrex.Result.t()} | {:error, Postgrex.Error.t() | :skipped}]}
+          | {:error, Exception.t()}
+  def pipeline(conn, operations, opts \\ []) when is_list(operations) do
+    batch = %Postgrex.Batch{operations: operations}
+
+    with {:ok, _, results} <- DBConnection.execute(conn, batch, operations, opts) do
+      {:ok, results}
+    end
+  end
+
+  @doc """
+  Same as `pipeline/3`, raising on connection or protocol errors.
+  """
+  @spec pipeline!(conn, [Postgrex.Batch.operation()], [execute_option]) :: [
+          {:ok, Postgrex.Result.t()} | {:error, Postgrex.Error.t() | :skipped}
+        ]
+  def pipeline!(conn, operations, opts \\ []) when is_list(operations) do
+    batch = %Postgrex.Batch{operations: operations}
+    DBConnection.execute!(conn, batch, operations, opts)
+  end
+
+  @doc """
   Closes an (extended) prepared query and returns `:ok` or
   `{:error, %Postgrex.Error{}}` if there was an error. Closing a query releases
   any resources held by postgresql for a prepared query with that name. See

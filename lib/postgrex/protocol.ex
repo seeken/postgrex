@@ -1,7 +1,7 @@
 defmodule Postgrex.Protocol do
   @moduledoc false
 
-  alias Postgrex.{Types, TypeServer, Query, TextQuery, Cursor, Copy}
+  alias Postgrex.{Types, TypeServer, Query, TextQuery, Cursor, Copy, Batch}
   import Postgrex.{Messages, BinaryUtils}
   require Logger
   use DBConnection
@@ -470,6 +470,18 @@ defmodule Postgrex.Protocol do
       false ->
         handle_execute_result(query, params, opts, s)
     end
+  end
+
+  def handle_execute(%Batch{} = batch, encoded_ops, opts, %{postgres: {_, _}} = s) do
+    lock_error(s, :execute, batch)
+    |> then(fn err ->
+      _ = {encoded_ops, opts}
+      err
+    end)
+  end
+
+  def handle_execute(%Batch{} = batch, encoded_ops, opts, s) do
+    handle_batch(batch, encoded_ops, opts, s)
   end
 
   def handle_execute(%TextQuery{statement: statement} = query, [], opts, s) do
@@ -3078,6 +3090,297 @@ defmodule Postgrex.Protocol do
     end
   end
 
+  ## batch pipeline
+
+  defp handle_batch(batch, [], _opts, s) do
+    {:ok, batch, [], s}
+  end
+
+  defp handle_batch(batch, encoded_ops, opts, %{buffer: buffer, postgres: initial_postgres} = s) do
+    status = new_status(opts, mode: :transaction)
+    {segments, msgs} = build_batch_wire(encoded_ops, s)
+
+    case msg_send(%{s | buffer: nil}, msgs, buffer) do
+      :ok ->
+        case recv_batch_segments(segments, %{s | buffer: nil}, status, buffer, []) do
+          {:ok, _results, %{postgres: final_postgres, transactions: :strict} = s}
+          when initial_postgres == :idle and final_postgres != :idle ->
+            sync_error(s, final_postgres, s.buffer)
+
+          {:ok, results, s} ->
+            {:ok, batch, results, s}
+
+          {:disconnect, _, _} = dis ->
+            dis
+        end
+
+      {:disconnect, _, _} = dis ->
+        dis
+    end
+  end
+
+  defp build_batch_wire(ops, s) do
+    segments = split_batch_segments(ops, [], [])
+
+    {segments, msgs_rev, _seen} =
+      Enum.reduce(segments, {[], [], %{}}, fn
+        {:simple, sql}, {segs, msgs, seen} ->
+          {[{:simple, sql} | segs], [msg_query(statement: sql) | msgs], seen}
+
+        {:extended, queries}, {segs, msgs, seen} ->
+          {q_plans, msgs, seen} =
+            Enum.reduce(queries, {[], msgs, seen}, fn {:query, query, params},
+                                                      {plans, acc_msgs, acc_seen} ->
+              %Query{
+                name: name,
+                ref: ref,
+                statement: statement,
+                param_oids: param_oids,
+                param_formats: pfs,
+                result_formats: rfs,
+                types: query_types
+              } = query
+
+              can_cache? = name != "" and s.queries != nil and s.types == query_types
+              wire_name = if can_cache?, do: name, else: ""
+
+              {needs_close?, needs_parse?, cache_after?} =
+                cond do
+                  not can_cache? ->
+                    {false, true, false}
+
+                  Map.get(acc_seen, name) == ref ->
+                    {false, false, false}
+
+                  Map.has_key?(acc_seen, name) ->
+                    {true, true, true}
+
+                  query_member?(s, query) ->
+                    {false, false, false}
+
+                  query_name_exists?(s, name) ->
+                    {true, true, true}
+
+                  true ->
+                    {false, true, true}
+                end
+
+              acc_msgs =
+                if needs_close? do
+                  [msg_close(type: :statement, name: wire_name) | acc_msgs]
+                else
+                  acc_msgs
+                end
+
+              acc_msgs =
+                if needs_parse? do
+                  [
+                    msg_parse(name: wire_name, statement: statement, type_oids: param_oids)
+                    | acc_msgs
+                  ]
+                else
+                  acc_msgs
+                end
+
+              acc_msgs = [
+                msg_execute(name_port: "", max_rows: 0),
+                msg_bind(
+                  name_port: "",
+                  name_stat: wire_name,
+                  param_formats: pfs,
+                  params: params,
+                  result_formats: rfs
+                )
+                | acc_msgs
+              ]
+
+              acc_seen = if can_cache?, do: Map.put(acc_seen, name, ref), else: acc_seen
+              {[{query, needs_close?, needs_parse?, cache_after?} | plans], acc_msgs, acc_seen}
+            end)
+
+          {[{:extended, Enum.reverse(q_plans)} | segs], [msg_sync() | msgs], seen}
+      end)
+
+    {Enum.reverse(segments), Enum.reverse(msgs_rev)}
+  end
+
+  defp split_batch_segments([], [], acc), do: Enum.reverse(acc)
+
+  defp split_batch_segments([], pending, acc),
+    do: Enum.reverse([{:extended, Enum.reverse(pending)} | acc])
+
+  defp split_batch_segments([:sync | rest], [], acc),
+    do: split_batch_segments(rest, [], acc)
+
+  defp split_batch_segments([:sync | rest], pending, acc),
+    do: split_batch_segments(rest, [], [{:extended, Enum.reverse(pending)} | acc])
+
+  defp split_batch_segments([{:simple, sql} | rest], [], acc),
+    do: split_batch_segments(rest, [], [{:simple, sql} | acc])
+
+  defp split_batch_segments([{:simple, sql} | rest], pending, acc),
+    do: split_batch_segments(rest, [], [{:simple, sql}, {:extended, Enum.reverse(pending)} | acc])
+
+  defp split_batch_segments([{:query, _, _} = q | rest], pending, acc),
+    do: split_batch_segments(rest, [q | pending], acc)
+
+  defp recv_batch_segments([], s, _status, buffer, acc) do
+    {:ok, Enum.reverse(acc), %{s | buffer: buffer}}
+  end
+
+  defp recv_batch_segments([{:simple, _sql} | rest], s, status, buffer, acc) do
+    case recv_batch_simple(s, status, [], [], [], nil, buffer) do
+      {:ok, result, s, buffer} ->
+        recv_batch_segments(rest, s, status, buffer, [result | acc])
+
+      {:disconnect, _, _} = dis ->
+        dis
+    end
+  end
+
+  defp recv_batch_segments([{:extended, plans} | rest], s, status, buffer, acc) do
+    case recv_batch_extended(plans, s, status, buffer, acc) do
+      {:ok, acc, s, buffer} ->
+        recv_batch_segments(rest, s, status, buffer, acc)
+
+      {:disconnect, _, _} = dis ->
+        dis
+    end
+  end
+
+  defp recv_batch_simple(s, status, results, columns, rows, err, buffer) do
+    case msg_recv(s, :infinity, buffer) do
+      {:ok, msg_row_desc(fields: fields), buffer} ->
+        recv_batch_simple(s, status, results, column_names(fields), [], err, buffer)
+
+      {:ok, msg_data_row(values: values), buffer} ->
+        row = Types.decode_simple(values, s.types)
+        recv_batch_simple(s, status, results, columns, [row | rows], err, buffer)
+
+      {:ok, msg_command_complete(tag: tag), buffer} ->
+        {result, s} = done(s, columns, Enum.reverse(rows), [tag])
+        recv_batch_simple(s, status, [result | results], [], [], err, buffer)
+
+      {:ok, msg_empty_query(), buffer} ->
+        {result, s} = done_empty(s)
+        recv_batch_simple(s, status, [result | results], [], [], err, buffer)
+
+      {:ok, msg_error(fields: fields), buffer} ->
+        err = err || Postgrex.Error.exception(postgres: fields, connection_id: s.connection_id)
+        recv_batch_simple(s, status, results, [], [], err, buffer)
+
+      {:ok, msg_ready(status: postgres), buffer} ->
+        s = %{s | postgres: postgres}
+
+        outcome =
+          cond do
+            not is_nil(err) -> {:error, err}
+            results != [] -> {:ok, :simple, hd(results)}
+            true -> {:ok, :simple, %Postgrex.Result{connection_id: s.connection_id}}
+          end
+
+        {:ok, outcome, s, buffer}
+
+      {:ok, msg, buffer} ->
+        s = handle_msg(s, status, msg)
+        recv_batch_simple(s, status, results, columns, rows, err, buffer)
+
+      {:disconnect, _, _} = dis ->
+        dis
+    end
+  end
+
+  defp recv_batch_extended([], s, status, buffer, acc) do
+    case recv_batch_ready(s, status, buffer) do
+      {:ok, s, buffer} -> {:ok, acc, s, buffer}
+      {:disconnect, _, _} = dis -> dis
+    end
+  end
+
+  defp recv_batch_extended(
+         [{query, needs_close?, needs_parse?, cache_after?} | rest],
+         s,
+         status,
+         buffer,
+         acc
+       ) do
+    with {:ok, s, buffer} <- maybe_recv_batch_close(needs_close?, s, status, buffer),
+         {:ok, s, buffer} <-
+           maybe_recv_batch_parse(needs_parse?, cache_after?, query, s, status, buffer),
+         {:ok, s, buffer} <- recv_bind(s, status, buffer),
+         {:ok, result, s, buffer} <- recv_execute(s, status, query, buffer) do
+      recv_batch_extended(rest, s, status, buffer, [{:ok, query, result} | acc])
+    else
+      {:error, %Postgrex.Error{} = err, s, buffer} ->
+        query_delete_on_error(s, err, query)
+        err = %{err | connection_id: s.connection_id}
+        acc = [{:error, err} | acc]
+        acc = Enum.reduce(rest, acc, fn _, a -> [{:error, :skipped} | a] end)
+
+        case recv_batch_ready(s, status, buffer) do
+          {:ok, s, buffer} -> {:ok, acc, s, buffer}
+          {:disconnect, _, _} = dis -> dis
+        end
+
+      {:disconnect, _, _} = dis ->
+        dis
+    end
+  end
+
+  defp maybe_recv_batch_close(false, s, _status, buffer), do: {:ok, s, buffer}
+
+  defp maybe_recv_batch_close(true, s, status, buffer) do
+    case msg_recv(s, :infinity, buffer) do
+      {:ok, msg_close_complete(), buffer} ->
+        {:ok, s, buffer}
+
+      {:ok, msg_error(fields: fields), buffer} ->
+        {:error, Postgrex.Error.exception(postgres: fields), s, buffer}
+
+      {:ok, msg, buffer} ->
+        s = handle_msg(s, status, msg)
+        maybe_recv_batch_close(true, s, status, buffer)
+
+      {:disconnect, _, _} = dis ->
+        dis
+    end
+  end
+
+  defp maybe_recv_batch_parse(false, _cache_after?, _query, s, _status, buffer),
+    do: {:ok, s, buffer}
+
+  defp maybe_recv_batch_parse(true, cache_after?, query, s, status, buffer) do
+    case msg_recv(s, :infinity, buffer) do
+      {:ok, msg_parse_complete(), buffer} ->
+        if cache_after?, do: query_put(s, query)
+        {:ok, s, buffer}
+
+      {:ok, msg_error(fields: fields), buffer} ->
+        {:error, Postgrex.Error.exception(postgres: fields), s, buffer}
+
+      {:ok, msg, buffer} ->
+        s = handle_msg(s, status, msg)
+        maybe_recv_batch_parse(true, cache_after?, query, s, status, buffer)
+
+      {:disconnect, _, _} = dis ->
+        dis
+    end
+  end
+
+  defp recv_batch_ready(s, status, buffer) do
+    case msg_recv(s, :infinity, buffer) do
+      {:ok, msg_ready(status: postgres), buffer} ->
+        {:ok, %{s | postgres: postgres}, buffer}
+
+      {:ok, msg, buffer} ->
+        s = handle_msg(s, status, msg)
+        recv_batch_ready(s, status, buffer)
+
+      {:disconnect, _, _} = dis ->
+        dis
+    end
+  end
+
   ## transaction
 
   defp build_commit_statement(opts, %{buffer: buffer} = s) do
@@ -3818,6 +4121,17 @@ defmodule Postgrex.Protocol do
   end
 
   defp query_delete_on_error(_, _, _), do: :ok
+
+  defp query_name_exists?(%{queries: nil}, _), do: false
+  defp query_name_exists?(_, ""), do: false
+
+  defp query_name_exists?(%{queries: queries}, name) do
+    try do
+      :ets.member(queries, name)
+    rescue
+      ArgumentError -> false
+    end
+  end
 
   defp query_member?(%{queries: nil}, _), do: false
   defp query_member?(_, %{name: ""}), do: false
