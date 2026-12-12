@@ -615,6 +615,12 @@ defmodule Postgrex do
     transaction, otherwise set to `:transaction` (default: `:transaction`);
     * `:commit_comment` - When a binary string is provided, prepends the text as
     a comment attached to the `COMMIT` statement issued to close the transaction (default: `nil`);
+    * `:defer_begin` - When `true`, defers sending `BEGIN` (and any `:set_local`
+    settings) until the first statement executes inside the transaction, coalescing
+    them into the same socket send (0 round trips for empty transactions; default: `false`);
+    * `:read_only` - When `true`, opens the transaction with `BEGIN READ ONLY` (default: `false`);
+    * `:set_local` - A list of `{setting_name, value}` binary tuples applied via
+    `pg_catalog.set_config(name, value, true)` in the opening `BEGIN` message (default: `nil`);
 
   The `:timeout` is for the duration of the transaction and all nested
   transactions and requests. This timeout overrides timeouts set by internal

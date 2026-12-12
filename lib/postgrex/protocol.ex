@@ -34,7 +34,8 @@ defmodule Postgrex.Protocol do
             scram: nil,
             scram_cb: nil,
             disable_composite_types: false,
-            messages: []
+            messages: [],
+            pending_begin: nil
 
   @type state :: %__MODULE__{
           sock: {module, any},
@@ -397,20 +398,22 @@ defmodule Postgrex.Protocol do
   end
 
   def handle_prepare(%Query{name: ""} = query, opts, s) do
-    prepare = Keyword.get(opts, :postgrex_prepare, false)
-    status = new_status(opts, prepare: prepare)
-    comment = Keyword.get(opts, :comment)
+    with {:ok, s} <- ensure_begin_flushed(opts, s) do
+      prepare = Keyword.get(opts, :postgrex_prepare, false)
+      status = new_status(opts, prepare: prepare)
+      comment = Keyword.get(opts, :comment)
 
-    result =
-      case prepare do
-        true ->
-          parse_describe_close(s, status, query)
+      result =
+        case prepare do
+          true ->
+            parse_describe_close(s, status, query)
 
-        false ->
-          parse_describe_flush(s, status, query, comment)
-      end
+          false ->
+            parse_describe_flush(s, status, query, comment)
+        end
 
-    handle_disconnect_retry(result)
+      handle_disconnect_retry(result)
+    end
   end
 
   def handle_prepare(%Query{} = query, opts, %{queries: nil} = s) do
@@ -422,19 +425,21 @@ defmodule Postgrex.Protocol do
     if new_query = cached_query(s, query) do
       {:ok, new_query, s}
     else
-      prepare = Keyword.get(opts, :postgrex_prepare, false)
-      status = new_status(opts, prepare: prepare)
-      comment = Keyword.get(opts, :comment)
+      with {:ok, s} <- ensure_begin_flushed(opts, s) do
+        prepare = Keyword.get(opts, :postgrex_prepare, false)
+        status = new_status(opts, prepare: prepare)
+        comment = Keyword.get(opts, :comment)
 
-      result =
-        case prepare do
-          true -> close_parse_describe(s, status, query)
-          false -> close_parse_describe_flush(s, status, query, comment)
+        result =
+          case prepare do
+            true -> close_parse_describe(s, status, query)
+            false -> close_parse_describe_flush(s, status, query, comment)
+          end
+
+        case result do
+          {:ok, query, s} -> {:ok, query, %{s | messages: []}}
+          other -> handle_disconnect_retry(other)
         end
-
-      case result do
-        {:ok, query, s} -> {:ok, query, %{s | messages: []}}
-        other -> handle_disconnect_retry(other)
       end
     end
   end
@@ -469,6 +474,22 @@ defmodule Postgrex.Protocol do
 
       false ->
         handle_execute_result(query, params, opts, s)
+    end
+  end
+
+  def handle_execute(
+        %TextQuery{statement: statement} = query,
+        [],
+        opts,
+        %{pending_begin: pending} = s
+      )
+      when not is_nil(pending) do
+    case handle_simple_with_pending_begin(pending, statement, opts, s) do
+      {:ok, [first_result | _], s} ->
+        {:ok, query, first_result, s}
+
+      {error, _, _} = other when error in [:error, :disconnect] ->
+        other
     end
   end
 
@@ -538,16 +559,18 @@ defmodule Postgrex.Protocol do
   end
 
   defp handle_execute_copy(query, params, opts, s) do
-    %{connection_id: connection_id} = s
+    with {:ok, s} <- ensure_begin_flushed(opts, s) do
+      %{connection_id: connection_id} = s
 
-    copy = %Copy{
-      portal: make_portal(),
-      ref: make_ref(),
-      query: query,
-      connection_id: connection_id
-    }
+      copy = %Copy{
+        portal: make_portal(),
+        ref: make_ref(),
+        query: query,
+        connection_id: connection_id
+      }
 
-    handle_bind(query, params, copy, opts, s)
+      handle_bind(query, params, copy, opts, s)
+    end
   end
 
   @impl true
@@ -577,16 +600,18 @@ defmodule Postgrex.Protocol do
           | {:disconnect, %RuntimeError{}, state}
           | {:disconnect, %DBConnection.ConnectionError{}, state}
   def handle_declare(query, params, opts, s) do
-    %{connection_id: connection_id} = s
+    with {:ok, s} <- ensure_begin_flushed(opts, s) do
+      %{connection_id: connection_id} = s
 
-    cursor = %Cursor{
-      portal: make_portal(),
-      ref: make_ref(),
-      connection_id: connection_id,
-      mode: mode(opts)
-    }
+      cursor = %Cursor{
+        portal: make_portal(),
+        ref: make_ref(),
+        connection_id: connection_id,
+        mode: mode(opts)
+      }
 
-    handle_bind(query, params, cursor, opts, s)
+      handle_bind(query, params, cursor, opts, s)
+    end
   end
 
   @impl true
@@ -642,12 +667,22 @@ defmodule Postgrex.Protocol do
     lock_error(s, :begin)
   end
 
-  def handle_begin(opts, %{postgres: postgres} = s) do
+  def handle_begin(opts, %{postgres: postgres, pending_begin: pending} = s) do
     case Keyword.get(opts, :mode, :transaction) do
       :transaction when postgres == :idle ->
-        statement = "BEGIN"
-        result = handle_transaction(statement, opts, s)
-        handle_disconnect_retry(result)
+        with {:ok, statement} <- build_begin_statement(opts, s) do
+          if Keyword.get(opts, :defer_begin, false) do
+            result = %Postgrex.Result{command: :begin, connection_id: s.connection_id}
+            {:ok, result, %{s | postgres: :transaction, pending_begin: statement}}
+          else
+            result = handle_transaction(statement, opts, s)
+            handle_disconnect_retry(result)
+          end
+        end
+
+      :savepoint when postgres == :transaction and not is_nil(pending) ->
+        statement = [pending, "; SAVEPOINT postgrex_savepoint"]
+        handle_transaction(statement, opts, %{s | postgres: :idle, pending_begin: nil})
 
       :savepoint when postgres == :transaction ->
         statement = "SAVEPOINT postgrex_savepoint"
@@ -668,8 +703,14 @@ defmodule Postgrex.Protocol do
     lock_error(s, :commit)
   end
 
-  def handle_commit(opts, %{postgres: postgres} = s) do
+  def handle_commit(opts, %{postgres: postgres, pending_begin: pending} = s) do
     case Keyword.get(opts, :mode, :transaction) do
+      :transaction when postgres == :transaction and not is_nil(pending) ->
+        with {:ok, _statement} <- build_commit_statement(opts, s) do
+          result = %Postgrex.Result{command: :commit, connection_id: s.connection_id}
+          {:ok, result, %{s | postgres: :idle, pending_begin: nil}}
+        end
+
       :transaction when postgres == :transaction ->
         with {:ok, statement} <- build_commit_statement(opts, s) do
           handle_transaction(statement, opts, s)
@@ -694,8 +735,12 @@ defmodule Postgrex.Protocol do
     lock_error(s, :rollback)
   end
 
-  def handle_rollback(opts, %{postgres: postgres} = s) do
+  def handle_rollback(opts, %{postgres: postgres, pending_begin: pending} = s) do
     case Keyword.get(opts, :mode, :transaction) do
+      :transaction when postgres in [:transaction, :error] and not is_nil(pending) ->
+        result = %Postgrex.Result{command: :rollback, connection_id: s.connection_id}
+        {:ok, result, %{s | postgres: :idle, pending_begin: nil}}
+
       :transaction when postgres in [:transaction, :error] ->
         statement = "ROLLBACK"
         handle_transaction(statement, opts, s)
@@ -2248,7 +2293,12 @@ defmodule Postgrex.Protocol do
     end
   end
 
-  defp bind_execute_close(s, %{mode: :transaction} = status, query, params) do
+  defp bind_execute_close(
+         %{pending_begin: pending} = s,
+         %{mode: :transaction} = status,
+         query,
+         params
+       ) do
     %Query{param_formats: pfs, result_formats: rfs, name: name} = query
     %{buffer: buffer} = s
 
@@ -2265,13 +2315,22 @@ defmodule Postgrex.Protocol do
       msg_sync()
     ]
 
-    with :ok <- msg_send(%{s | buffer: nil}, msgs, buffer) |> handle_disconnect_retry(),
+    msgs = maybe_prepend_begin(pending, msgs)
+
+    with :ok <-
+           msg_send(%{s | buffer: nil, pending_begin: nil}, msgs, buffer)
+           |> handle_disconnect_retry(),
+         {:ok, s, buffer} <-
+           recv_maybe_pending_begin(pending, %{s | pending_begin: nil}, status, buffer),
          {:ok, s, buffer} <- recv_bind(s, status, buffer) |> handle_disconnect_retry(),
          {:ok, result, s, buffer} <- recv_execute(s, status, query, buffer),
          {:ok, s, buffer} <- recv_close(s, status, buffer),
          {:ok, s} <- recv_ready(s, status, buffer) do
       {:ok, query, result, s}
     else
+      {:begin_error, err, s, buffer} ->
+        drain_after_begin_error(s, status, err, buffer)
+
       {:error, %Postgrex.Error{} = err, s, buffer} ->
         error_ready(s, status, err, buffer)
         |> maybe_disconnect()
@@ -2286,7 +2345,7 @@ defmodule Postgrex.Protocol do
     bind_execute(s, status, query, params)
   end
 
-  defp bind_execute(s, %{mode: :transaction} = status, query, params) do
+  defp bind_execute(%{pending_begin: pending} = s, %{mode: :transaction} = status, query, params) do
     %Query{param_formats: pfs, result_formats: rfs, name: name} = query
     %{buffer: buffer} = s
 
@@ -2302,12 +2361,21 @@ defmodule Postgrex.Protocol do
       msg_sync()
     ]
 
-    with :ok <- msg_send(%{s | buffer: nil}, msgs, buffer) |> handle_disconnect_retry(),
+    msgs = maybe_prepend_begin(pending, msgs)
+
+    with :ok <-
+           msg_send(%{s | buffer: nil, pending_begin: nil}, msgs, buffer)
+           |> handle_disconnect_retry(),
+         {:ok, s, buffer} <-
+           recv_maybe_pending_begin(pending, %{s | pending_begin: nil}, status, buffer),
          {:ok, s, buffer} <- recv_bind(s, status, buffer) |> handle_disconnect_retry(),
          {:ok, result, s, buffer} <- recv_execute(s, status, query, buffer),
          {:ok, s} <- recv_ready(s, status, buffer) do
       {:ok, query, result, s}
     else
+      {:begin_error, err, s, buffer} ->
+        drain_after_begin_error(s, status, err, buffer)
+
       {:error, %Postgrex.Error{} = err, s, buffer} ->
         query_delete_on_error(s, err, query)
 
@@ -2341,6 +2409,9 @@ defmodule Postgrex.Protocol do
          {:ok, _, s} <- recv_transaction(s, status, buffer) do
       {:ok, query, result, s}
     else
+      {:begin_error, err, s, buffer} ->
+        drain_after_begin_error(s, status, err, buffer, 2)
+
       {:error, %Postgrex.Error{} = err, s, buffer} ->
         query_delete_on_error(s, err, query)
         rollback_flushed(s, status, err, buffer)
@@ -2371,7 +2442,12 @@ defmodule Postgrex.Protocol do
     bind_execute(s, status, query, params)
   end
 
-  defp rebind_execute(%{postgres: :transaction} = s, %{mode: :savepoint} = status, query, params) do
+  defp rebind_execute(
+         %{postgres: :transaction, pending_begin: pending} = s,
+         %{mode: :savepoint} = status,
+         query,
+         params
+       ) do
     # using a named cache query so savepoint/simple query does not unprepare
     %Query{param_formats: pfs, result_formats: rfs, name: name} = query
     %{buffer: buffer} = s
@@ -2389,13 +2465,20 @@ defmodule Postgrex.Protocol do
       msg_query(statement: "RELEASE SAVEPOINT postgrex_query")
     ]
 
-    with :ok <- msg_send(%{s | buffer: nil}, msgs, buffer),
+    msgs = maybe_prepend_begin(pending, msgs)
+
+    with :ok <- msg_send(%{s | buffer: nil, pending_begin: nil}, msgs, buffer),
+         {:ok, s, buffer} <-
+           recv_maybe_pending_begin(pending, %{s | pending_begin: nil}, status, buffer),
          {:ok, _, %{buffer: buffer} = s} <- recv_transaction(s, status, buffer),
          {:ok, s, buffer} <- recv_bind(%{s | buffer: nil}, status, buffer),
          {:ok, result, s, buffer} <- recv_execute(s, status, query, buffer),
          {:ok, _, s} <- recv_transaction(s, status, buffer) do
       {:ok, query, result, s}
     else
+      {:begin_error, err, s, buffer} ->
+        drain_after_begin_error(s, status, err, buffer, 2)
+
       {:error, %Postgrex.Error{} = err, s, buffer} ->
         query_delete_on_error(s, err, query)
         rollback_flushed(s, status, err, buffer)
@@ -3080,6 +3163,178 @@ defmodule Postgrex.Protocol do
 
   ## transaction
 
+  defp build_begin_statement(opts, %{buffer: buffer} = s) do
+    base =
+      if Keyword.get(opts, :read_only, false) do
+        "BEGIN READ ONLY"
+      else
+        "BEGIN"
+      end
+
+    case Keyword.get(opts, :set_local) do
+      nil ->
+        {:ok, base}
+
+      [] ->
+        {:ok, base}
+
+      settings when is_list(settings) ->
+        with {:ok, calls} <- encode_set_local(settings, []) do
+          {:ok, [base, "; SELECT ", Enum.intersperse(calls, ", ")]}
+        else
+          {:error, message} ->
+            disconnect(s, Postgrex.Error.exception(message: message), buffer)
+        end
+
+      _ ->
+        disconnect(
+          s,
+          Postgrex.Error.exception(
+            message: "`:set_local` option must be a list of {key, value} pairs"
+          ),
+          buffer
+        )
+    end
+  end
+
+  defp encode_set_local([], acc), do: {:ok, Enum.reverse(acc)}
+
+  defp encode_set_local([{key, value} | rest], acc) when is_binary(key) and is_binary(value) do
+    if key =~ ~r/\A[a-zA-Z_][a-zA-Z0-9_.]*\z/ do
+      escaped = String.replace(value, "'", "''")
+
+      encode_set_local(rest, [["pg_catalog.set_config('", key, "', '", escaped, "', true)"] | acc])
+    else
+      {:error, "invalid `:set_local` setting name: #{inspect(key)}"}
+    end
+  end
+
+  defp encode_set_local([other | _], _acc) do
+    {:error, "invalid `:set_local` entry (expected {binary, binary}): #{inspect(other)}"}
+  end
+
+  defp ensure_begin_flushed(_opts, %{pending_begin: nil} = s), do: {:ok, s}
+
+  defp ensure_begin_flushed(opts, %{pending_begin: pending} = s) do
+    case handle_transaction(pending, opts, %{s | postgres: :idle, pending_begin: nil}) do
+      {:ok, _result, s} -> {:ok, s}
+      other -> other
+    end
+  end
+
+  defp maybe_prepend_begin(nil, msgs), do: msgs
+  defp maybe_prepend_begin(pending, msgs), do: [msg_query(statement: pending) | msgs]
+
+  defp recv_maybe_pending_begin(nil, s, _status, buffer), do: {:ok, s, buffer}
+
+  defp recv_maybe_pending_begin(_pending, s, status, buffer) do
+    recv_pending_begin(s, status, nil, buffer)
+  end
+
+  defp recv_pending_begin(s, status, err, buffer) do
+    case msg_recv(s, :infinity, buffer) do
+      {:ok, msg_ready(status: :transaction), buffer} when is_nil(err) ->
+        {:ok, %{s | postgres: :transaction}, buffer}
+
+      {:ok, msg_ready(status: postgres), buffer} when not is_nil(err) ->
+        {:begin_error, err, %{s | postgres: postgres}, buffer}
+
+      {:ok, msg_ready(status: unexpected), buffer} ->
+        sync_error(s, unexpected, buffer)
+
+      {:ok, msg_error(fields: fields), buffer} ->
+        err = err || Postgrex.Error.exception(postgres: fields, connection_id: s.connection_id)
+        recv_pending_begin(s, status, err, buffer)
+
+      {:ok, msg_command_complete(), buffer} ->
+        recv_pending_begin(s, status, err, buffer)
+
+      {:ok, msg_row_desc(), buffer} ->
+        recv_pending_begin(s, status, err, buffer)
+
+      {:ok, msg_data_row(), buffer} ->
+        recv_pending_begin(s, status, err, buffer)
+
+      {:ok, msg_empty_query(), buffer} ->
+        recv_pending_begin(s, status, err, buffer)
+
+      {:ok, msg, buffer} ->
+        s = handle_msg(s, status, msg)
+        recv_pending_begin(s, status, err, buffer)
+
+      {:disconnect, _, _} = dis ->
+        dis
+    end
+  end
+
+  defp drain_after_begin_error(s, status, err, buffer, trailing_ready_count \\ 1) do
+    # The trailing query (or savepoint + query + release) was sent in the same packet;
+    # drain through its ReadyForQuery message(s) so the socket stays synchronized.
+    case drain_ready_count(s, status, trailing_ready_count, buffer) do
+      {:ok, s} ->
+        {:error, err, s}
+
+      {:disconnect, _, _} = dis ->
+        dis
+    end
+  end
+
+  defp drain_ready_count(s, _status, 0, buffer), do: {:ok, %{s | buffer: buffer}}
+
+  defp drain_ready_count(s, status, remaining, buffer) do
+    case msg_recv(s, :infinity, buffer) do
+      {:ok, msg_ready(status: postgres), buffer} ->
+        drain_ready_count(%{s | postgres: postgres}, status, remaining - 1, buffer)
+
+      {:ok, msg_error(), buffer} ->
+        drain_ready_count(s, status, remaining, buffer)
+
+      {:ok, msg_bind_complete(), buffer} ->
+        drain_ready_count(s, status, remaining, buffer)
+
+      {:ok, msg_close_complete(), buffer} ->
+        drain_ready_count(s, status, remaining, buffer)
+
+      {:ok, msg_command_complete(), buffer} ->
+        drain_ready_count(s, status, remaining, buffer)
+
+      {:ok, msg_row_desc(), buffer} ->
+        drain_ready_count(s, status, remaining, buffer)
+
+      {:ok, msg_data_row(), buffer} ->
+        drain_ready_count(s, status, remaining, buffer)
+
+      {:ok, msg_no_data(), buffer} ->
+        drain_ready_count(s, status, remaining, buffer)
+
+      {:ok, msg_empty_query(), buffer} ->
+        drain_ready_count(s, status, remaining, buffer)
+
+      {:ok, msg, buffer} ->
+        s = handle_msg(s, status, msg)
+        drain_ready_count(s, status, remaining, buffer)
+
+      {:disconnect, _, _} = dis ->
+        dis
+    end
+  end
+
+  defp handle_simple_with_pending_begin(pending, statement, opts, %{buffer: buffer} = s) do
+    status = new_status(opts, mode: :transaction)
+    msgs = [msg_query(statement: pending), msg_query(statement: statement)]
+
+    with :ok <- msg_send(%{s | buffer: nil, pending_begin: nil}, msgs, buffer),
+         {:ok, s, buffer} <- recv_pending_begin(%{s | pending_begin: nil}, status, nil, buffer) do
+      recv_simple(s, status, [], [], [], buffer, :infinity)
+    else
+      {:begin_error, err, s, buffer} ->
+        drain_after_begin_error(s, status, err, buffer)
+
+      {:disconnect, _, _} = dis ->
+        dis
+    end
+  end
+
   defp build_commit_statement(opts, %{buffer: buffer} = s) do
     case Keyword.get(opts, :commit_comment) do
       comment when is_binary(comment) ->
@@ -3113,6 +3368,12 @@ defmodule Postgrex.Protocol do
     case msg_recv(s, :infinity, buffer) do
       {:ok, msg_command_complete(tag: tag), buffer} ->
         recv_transaction(s, status, [tag | tags], buffer)
+
+      {:ok, msg_row_desc(), buffer} ->
+        recv_transaction(s, status, tags, buffer)
+
+      {:ok, msg_data_row(), buffer} ->
+        recv_transaction(s, status, tags, buffer)
 
       {:ok, msg_error(fields: fields), buffer} ->
         err = Postgrex.Error.exception(postgres: fields)
